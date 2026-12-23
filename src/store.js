@@ -9,6 +9,7 @@ export const RADIO_DIR = GLib.build_filenamev([GLib.get_user_data_dir(), 'gnome-
 export const UNIT = 'net-widget-monitor.service';
 const UNIT_PATH = GLib.build_filenamev([GLib.get_user_config_dir(), 'systemd', 'user', UNIT]);
 const KEEP_DAYS = 14;
+const TRIAL_MAX_S = 4 * 86400;
 const text = b => new TextDecoder().decode(b);
 
 export function readJson(dir, name) {
@@ -48,13 +49,22 @@ export function buildReport(dir) {
     return { records, report };
 }
 
+/** t → is it in the first days of a lock test? Those samples prove its result. */
+function trialFilter(dir) {
+    const { done, active } = readJson(dir, 'trials.json');
+    const spans = [...(done || []), active].filter(p => Number.isFinite(p?.from))
+        .map(p => [p.from, Math.min(p.to ?? Infinity, p.from + TRIAL_MAX_S)]);
+    return t => spans.some(([a, b]) => t >= a && t < b);
+}
+
 /** Same rule as monitor.py, so old recordings go even when monitoring is off. */
 export function pruneOld(dir) {
     const limit = `samples-${GLib.DateTime.new_now_local().add_days(-KEEP_DAYS).format('%Y-%m-%d')}.jsonl`;
+    const inTrial = trialFilter(dir);
     for (const n of sampleFiles(dir)) {
         if (!n.startsWith('samples-') || n >= limit) continue;
         try {
-            const tests = parseSamples(text(GLib.file_get_contents(`${dir}/${n}`)[1])).filter(r => r.dl).map(slim);
+            const tests = parseSamples(text(GLib.file_get_contents(`${dir}/${n}`)[1])).filter(r => r.dl || inTrial(r.t)).map(slim);
             if (tests.length) GLib.file_set_contents_full(`${dir}/${n.replace('samples', 'tests')}`,
                 new TextEncoder().encode(`${tests.map(r => JSON.stringify(r)).join('\n')}\n`), GLib.FileSetContentsFlags.CONSISTENT, 0o600);
             GLib.unlink(`${dir}/${n}`);
@@ -64,7 +74,7 @@ export function pruneOld(dir) {
 
 /** Old speed tests stay as evidence, without the IDs that locate the cell. */
 function slim(rec) {
-    for (const r of [rec.r, rec.dl.r]) for (const k of ['PLMN', 'ENODEBID', 'CELL_ID', 'ENODEBID_5G', 'CELL_ID_5G']) if (r) delete r[k];
+    for (const r of [rec.r, rec.dl?.r]) for (const k of ['PLMN', 'ENODEBID', 'CELL_ID', 'ENODEBID_5G', 'CELL_ID_5G']) if (r) delete r[k];
     return rec;
 }
 

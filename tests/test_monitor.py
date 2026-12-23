@@ -145,15 +145,18 @@ class Pure(unittest.TestCase):
             now = 1_800_000_000
             mon.append_line(d, {"t": now}, now)
             past = now - 20 * 86400
+            mon.write_json(os.path.join(d, "trials.json"), {"done": [{"from": 3, "to": 5}, None, {"x": 1}], "active": None})
+            mon.append_line(d, {"t": 4, "r": {"PLMN": "9"}}, past)
             mon.append_line(d, {"t": 1}, past)
             mon.append_line(d, {"t": 2, "r": {"PCI": "1", "CELL_ID": "X"}, "dl": {"mbps": 5}}, past)
-            f = sorted(os.listdir(d))[-1]
+            f = [n for n in sorted(os.listdir(d)) if n.startswith("samples-")][-1]
             self.assertEqual(stat.S_IMODE(os.stat(os.path.join(d, f)).st_mode), 0o600)
             mon.prune(d, now)
             names = sorted(os.listdir(d))
-            self.assertEqual([names[0], names[1][:6]], [f, "tests-"])
+            self.assertEqual([names[0], names[1][:6], names[2]], [f, "tests-", "trials.json"])
             with open(os.path.join(d, names[1]), encoding="utf-8") as fh:
-                self.assertEqual(json.loads(fh.read()), {"t": 2, "r": {"PCI": "1"}, "dl": {"mbps": 5}})
+                self.assertEqual([json.loads(x) for x in fh],
+                                 [{"t": 4, "r": {}}, {"t": 2, "r": {"PCI": "1"}, "dl": {"mbps": 5}}])
             mon.prune(d, now)
             self.assertEqual(sorted(os.listdir(d)), names)
             self.assertTrue(mon.speed_wanted(d, now))

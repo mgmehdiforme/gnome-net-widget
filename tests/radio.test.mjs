@@ -220,3 +220,23 @@ test('a saved answer is dropped once a lock was tested after it', () => {
     assert.equal(current(none, { at: 1000, report: live }, { done: [{ from: 1500, to: 2000 }] }).verdict.kind, 'collecting');
     assert.equal(current(none, { at: 3000, report: live }, { done: [{ from: 1500, to: 2000 }] }).verdict.kind, 'one-config');
 });
+
+test('lock test results stay after the clean-up', () => {
+    // The clean-up keeps speed tests, plus everything in the first 4 days of a lock test.
+    const clean = (recs, ps) => recs.filter(r => r.dl || ps.some(p => r.t >= p.from && r.t < Math.min(p.to ?? Infinity, p.from + 4 * 86400)));
+    const recs = mbps => [...make(50, () => ({ r: B31, mbps: 12 })), ...make(24, () => ({ r: B7, mbps }), 50),
+        ...make(24, () => ({ r: B31, mbps: 12 }), 74), ...make(24 * 8, () => ({ r: B7, mbps }), 98)];
+    const one = { lock: LOCK, from: hour(50), to: hour(74) };
+    for (const [mbps, done, active, kind, result] of [
+        [30, [one], { lock: LOCK, from: hour(98) }, 'confirmed', 'confirmed'],
+        [30, [one], null, 'promising', 'promising'],
+        [3, [one], null, null, 'worse'],
+    ]) {
+        const trials = { done, active }, ps = [...done, active].filter(Boolean);
+        const data = active ? recs(mbps) : recs(mbps).filter(r => r.t < hour(98));
+        for (const rep of [analyse(data, { trials }), analyse(clean(data, ps), { trials })]) {
+            assert.equal(rep.trials[0].result, result);
+            if (kind) assert.equal(rep.verdict.kind, kind);
+        }
+    }
+});

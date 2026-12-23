@@ -286,20 +286,35 @@ def append_line(directory, rec, now):
         f.write(json.dumps(rec, separators=(",", ":")) + "\n")
 
 
+def trial_filter(directory):
+    """t -> is it in the first days of a lock test? Those samples are the proof of
+    its result, so they are kept. Same rule as store.js."""
+    data = read_json(os.path.join(directory, "trials.json"))
+    spans = []
+    for p in [*(data.get("done") or []), data.get("active")]:
+        try:
+            start = float(p["from"])
+            spans.append((start, min(float(p.get("to") or start + TRIAL_MAX_S), start + TRIAL_MAX_S)))
+        except (TypeError, KeyError, ValueError, AttributeError):
+            pass
+    return lambda t: any(a <= t < b for a, b in spans)
+
+
 def prune(directory, now, keep_days=KEEP_DAYS):
+    in_trial = trial_filter(directory)
     limit = time.strftime("samples-%Y-%m-%d.jsonl", time.localtime(now - keep_days * 86400))
     for name in os.listdir(directory):
         if not (name.startswith("samples-") and name.endswith(".jsonl") and name < limit):
             continue
         path = os.path.join(directory, name)
         tests = []
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
                 try:
                     rec = json.loads(line)
-                    if rec.get("dl"):
+                    if rec.get("dl") or in_trial(rec["t"]):
                         tests.append(slim(rec))
-                except (ValueError, AttributeError):
+                except (ValueError, AttributeError, KeyError, TypeError):
                     pass
         if tests:
             fd, tmp = tempfile.mkstemp(dir=directory)       # 0600
@@ -311,7 +326,7 @@ def prune(directory, now, keep_days=KEEP_DAYS):
 
 def slim(rec):
     """Old speed tests stay as evidence, without the IDs that locate the cell."""
-    for r in (rec.get("r"), rec["dl"].get("r")):
+    for r in (rec.get("r"), (rec.get("dl") or {}).get("r")):
         for k in ("PLMN", "ENODEBID", "CELL_ID", "ENODEBID_5G", "CELL_ID_5G"):
             if isinstance(r, dict):
                 r.pop(k, None)

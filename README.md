@@ -188,7 +188,7 @@ flowchart LR
 - **Cleans up completely** on disable, lock screen and layout switches: timers and idle callbacks removed, the ping process stopped, requests cancelled, actors and menus destroyed. If start-up fails halfway, it cleans up what it created.
 - **Correct numbers**: VPN/virtual interfaces excluded, counter resets and new interfaces handled, daily usage rolls over at midnight and survives restarts.
 - **Polite and contained on the network**: one small LAN request every 5 s only while a supported router answers, otherwise a retry every 5 minutes; redirects are never followed and oversized replies are ignored.
-- **Tested**: 45 JavaScript and 10 Python tests in [`tests/`](tests) cover the Advisor's decisions on data with a known answer (including pure noise and time-of-day traps), modem login and restart, the recorder, ping grading, interface filtering, counter resets, gateway decoding and router replies, using real `/proc` and router output formats.
+- **Tested**: 46 JavaScript and 10 Python tests in [`tests/`](tests) cover the Advisor's decisions on data with a known answer (including pure noise and time-of-day traps), modem login and restart, the recorder, ping grading, interface filtering, counter resets, gateway decoding and router replies, using real `/proc` and router output formats.
 - **CI**: syntax check of every module (extension, dev loader, tests), unit tests, `metadata.json` validation and a packed extension zip on every push; tagged versions attach the zip to a GitHub release.
 - **State in one file**: `~/.local/share/gnome-net-widget/state.json` (layout, position, today's usage). Delete it to reset.
 
@@ -196,7 +196,7 @@ flowchart LR
 
 The widget talks to `1.1.1.1` (ping) and, if present, your own router on the LAN. If you turn on the Connection Advisor, it also downloads test data from `speed.cloudflare.com`. No analytics, no accounts.
 
-The Advisor's recordings stay on your computer, readable only by you (`~/.local/share/gnome-net-widget/radio/`), and are deleted after 14 days (checked while monitoring runs and whenever you open the Advisor). The uninstaller removes the saved modem password but keeps these files, and tells you where they are. Only the speed tests themselves are kept as evidence for the result, without the tower IDs, until you delete the data. Recent recordings contain cell IDs, which reveal roughly where you live: don't post those files publicly.
+The Advisor's recordings stay on your computer, readable only by you (`~/.local/share/gnome-net-widget/radio/`), and are deleted after 14 days (checked while monitoring runs and whenever you open the Advisor). The uninstaller removes the saved modem password but keeps these files, and tells you where they are. Only speed tests and the recordings of your lock tests are kept as evidence for the result, without the tower IDs, until you delete the data. Recent recordings contain cell IDs, which reveal roughly where you live: don't post those files publicly.
 
 ## 🧩 What's inside
 
