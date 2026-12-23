@@ -133,3 +133,13 @@ export function parseRouterStatus(json) {
     const bars = type === 'NO SIGNAL' ? 0 : Math.max(0, Math.min(SIGNAL_MAX, Number(json.signal_lvl) || 0));
     return { type, raw: String(json.network_type_str), bars, operator: String(json.network_operator || '').trim() };
 }
+
+/** Hex band mask of the modem ("8000000085") → ['1','3','8','40']. */
+export function bandsFromMask(hex) {
+    const h = String(hex || '').trim().replace(/^0x/i, '');
+    if (!/^[0-9a-f]+$/i.test(h)) return [];
+    const out = [];
+    const bits = BigInt(`0x${h}`);
+    for (let i = 0n; i < 256n; i++) if ((bits >> i) & 1n) out.push(String(i + 1n));
+    return out;
+}

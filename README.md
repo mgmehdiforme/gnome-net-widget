@@ -37,11 +37,13 @@ What it shows, live:
 - **Speed**: download ↓ and upload ↑ every second, with traffic bars that grow with the load.
 - **Activity lights** (Status layout): ↓ blinks blue when you receive, ↑ blinks violet when you send, like a modem.
 - **Network type and signal**: **5G** / **4G+** / **4G** / 3G with 0–5 bars, read from your router. ([which routers](#-5g--4g-signal-from-your-router))
+- **Connection Advisor** (ZLT-style modems): records which bands and cells you are on next to your real speed, and after two days tells you whether a band or cell lock is worth it. ([how](#-connection-advisor-should-you-lock-a-band))
+- **Restart modem** from the widget, with a confirmation and proof that it really restarted.
 - **Today's usage**: total downloaded and uploaded, reset at midnight, kept across restarts.
 
 ## ⚡ Install
 
-Needs GNOME Shell 49 or 50 and the standard `ping` command (installed on every mainstream distro). Nothing else.
+Needs GNOME Shell 49 or 50 and the standard `ping` command. The Connection Advisor also uses `gjs`, `python3` and systemd. All of these come with every mainstream GNOME distro.
 
 ```bash
 git clone https://github.com/mgmehdiforme/gnome-net-widget
@@ -52,7 +54,7 @@ bash install.sh
 Then **log out and back in once**: GNOME on Wayland only loads new (and updated) extensions at login. The widget appears in the bottom-right corner, above your windows; it hides when a window goes fullscreen.
 
 - **Move it**: drag it with the left mouse button. It remembers the spot (anchored to the nearest screen corner, per monitor).
-- **Change the layout**: right-click it.
+- **Options**: the ⋮ button (or a right-click) opens layouts, the Connection Advisor and the modem restart.
 - **Big layout**: left-click it to open the details panel (60-second graph, connection type, loss, today's usage).
 - **Uninstall**: `bash uninstall.sh`.
 
@@ -108,6 +110,49 @@ No login and no password are needed, and nothing is changed on the router. **If 
 
 Have a different router with a similar status endpoint? Open an issue with its JSON reply (remove any personal data first). Adding a parser is a few lines in [`src/lib.js`](src/lib.js).
 
+## 📡 Connection Advisor: should you lock a band?
+
+Full signal bars can still mean a slow connection: the bars show signal *strength*, while speed depends on signal *quality* (SINR) and on how busy the cell is. Modems choose bands and cells mostly by themselves, and not always well. Band and cell locks can fix that, or make things worse. The Advisor measures instead of guessing.
+
+<img src="assets/advisor.png" alt="Connection Advisor window suggesting a band 7 lock, with the evidence and the steps (demo data)" width="620">
+
+<sub>Demo data, to show what a finding looks like.</sub>
+
+**How to use it:** ⋮ → *Connection advisor…* → turn on *Record bands, cells and speed* → leave it for two days. You get a notification when the result is ready.
+
+**What it records**, every 30 seconds, also with the screen locked:
+
+- the modem's read-only radio status (command 205, no login): bands including carrier aggregation, main cell, RSRP, SINR
+- latency and loss on the modem's own link, measured with TCP connections (ICMP is blocked on some mobile networks)
+- a short download (8 MB at most) every 40 minutes. The modem is read *during* the download, because modems add bands only under load
+
+**How it decides:**
+
+| Result | Meaning |
+|---|---|
+| **Try this lock** | One option was at least 20 % faster *at the same times of day*, and a permutation test says luck is an unlikely reason (under 3 %) |
+| **Locks worth testing** | The modem always used the same bands, so watching cannot tell. It lists the trials that can |
+| **No clear winner yet** | Two days were not enough to be sure. It keeps measuring, for five days at most |
+| **Leave it on automatic** | Nothing was usefully faster. A lock would add risk for no proven gain |
+| **Keep the lock** | You tried it for about a day, twice, and it won both times against automatic mode |
+
+It also says when a lock is *not* the answer: weak signal, weak Wi-Fi, a noisy location, or a network that is simply busy in the evening.
+
+A lock is only called proven from data recorded while it was active. Press *I turned this lock on* / *off* so the Advisor knows when. It checks against the modem that the lock really took effect.
+
+**Good to know**
+
+- The Advisor never changes a modem setting. It gives you the menu path and how to undo it. Some operators hide the lock pages for normal accounts.
+- Speed tests use up to 380 MB a day and stop when the result is ready (or, during a lock test, after four days). The result is saved. Above roughly 80 Mbps the small test download gets less exact. You can turn them off, but then bands can't be compared by speed.
+- With a VPN on, speeds are what you get through the VPN. Tests with and without it are never mixed.
+- Traffic from other devices on the same modem can't be seen from this computer and adds noise.
+
+## 🔄 Restarting the modem
+
+⋮ → *Restart modem…*. The modem only restarts for a signed-in user, so the first time you enter the password of its web page. It is stored in the GNOME keyring (if you want), tied to that one modem. Wrong passwords are never retried, because the modem locks sign-in after a few. The widget then follows the modem's own uptime counter, so "restarted" means it really did.
+
+> **Status:** the login and restart protocol comes from the ZLT X21's own web page and is tested against a mock modem, not yet on many real ones. The modem's page uses plain HTTP, so someone on your LAN could capture the sign-in hash, exactly as when you use the page itself.
+
 ## 🧭 Architecture
 
 ```mermaid
@@ -132,6 +177,9 @@ flowchart LR
 
 - **`src/lib.js`**: every parser and rule (ping grading, `/proc` parsing, gateway decoding, router reply, formatting). No GNOME imports, so it runs under plain Node in CI.
 - **`src/widget.js`**: the data loop (GLib timers, `Gio.Subprocess` for ping, libsoup 3 for the router) and the five St/Clutter views. One shared state object; a view only renders it.
+- **`src/monitor.py`**: the background recorder, a systemd *user* service (Python standard library only). It keeps running while the screen is locked and GNOME extensions are off.
+- **`src/radio.js`**: the Advisor's analysis, pure and unit-tested. `src/advisor.js` is the GTK 4 window, `src/report.js` the hourly check that notifies you.
+- **`src/modem.js`**: modem login and restart, independent of GNOME so it runs against a mock modem in CI. `src/net.js` adds HTTP and the keyring.
 - **`src/extension.js`**: `enable()` creates the widget, `disable()` destroys it.
 
 ## ✅ What makes it production-ready
@@ -140,13 +188,15 @@ flowchart LR
 - **Cleans up completely** on disable, lock screen and layout switches: timers and idle callbacks removed, the ping process stopped, requests cancelled, actors and menus destroyed. If start-up fails halfway, it cleans up what it created.
 - **Correct numbers**: VPN/virtual interfaces excluded, counter resets and new interfaces handled, daily usage rolls over at midnight and survives restarts.
 - **Polite and contained on the network**: one small LAN request every 5 s only while a supported router answers, otherwise a retry every 5 minutes; redirects are never followed and oversized replies are ignored.
-- **Tested**: 14 tests in [`tests/lib.test.mjs`](tests/lib.test.mjs) cover ping grading, interface filtering, counter resets, gateway decoding and router replies, using real `/proc` and router output formats.
+- **Tested**: 45 JavaScript and 10 Python tests in [`tests/`](tests) cover the Advisor's decisions on data with a known answer (including pure noise and time-of-day traps), modem login and restart, the recorder, ping grading, interface filtering, counter resets, gateway decoding and router replies, using real `/proc` and router output formats.
 - **CI**: syntax check of every module (extension, dev loader, tests), unit tests, `metadata.json` validation and a packed extension zip on every push; tagged versions attach the zip to a GitHub release.
 - **State in one file**: `~/.local/share/gnome-net-widget/state.json` (layout, position, today's usage). Delete it to reset.
 
 ## 🔒 Privacy
 
-The widget talks to exactly two places: `1.1.1.1` (ping) and, if present, your own router on the LAN. No analytics, no accounts, nothing sent anywhere else.
+The widget talks to `1.1.1.1` (ping) and, if present, your own router on the LAN. If you turn on the Connection Advisor, it also downloads test data from `speed.cloudflare.com`. No analytics, no accounts.
+
+The Advisor's recordings stay on your computer, readable only by you (`~/.local/share/gnome-net-widget/radio/`), and are deleted after 14 days (checked while monitoring runs and whenever you open the Advisor). The uninstaller removes the saved modem password but keeps these files, and tells you where they are. Only the speed tests themselves are kept as evidence for the result, without the tower IDs, until you delete the data. Recent recordings contain cell IDs, which reveal roughly where you live: don't post those files publicly.
 
 ## 🧩 What's inside
 
@@ -154,10 +204,15 @@ The widget talks to exactly two places: `1.1.1.1` (ping) and, if present, your o
 gnome-net-widget/
 ├── src/
 │   ├── extension.js      enable / disable
-│   ├── widget.js         data loop + the 5 layouts
-│   ├── lib.js            pure parsers and rules (unit-tested)
+│   ├── widget.js         data loop, the 5 layouts, options menu
+│   ├── restart-dialog.js the restart confirmation
+│   ├── lib.js            pure parsers and rules
+│   ├── modem.js · net.js modem login + restart · HTTP + keyring
+│   ├── monitor.py        background recorder (systemd user service)
+│   ├── radio.js          Connection Advisor analysis
+│   ├── advisor.js · report.js · store.js   window · hourly check · files + service
 │   └── metadata.json     uuid net-widget@mgmehdiforme.github.io, GNOME 49–50
-├── tests/lib.test.mjs    node --test, no dependencies
+├── tests/                node --test and python3 -m unittest, no dependencies
 ├── install.sh · uninstall.sh
 ├── scripts/pack.sh       builds the installable zip
 ├── dev/                  hot-reload loader for development (see below)
@@ -175,7 +230,7 @@ touch ~/.cache/hot-reload/snap-request   # saves ~/.cache/hot-reload/snap.png of
 journalctl --user -f -o cat | grep -i hot-reload   # errors
 ```
 
-Run the tests with `npm test` (Node 20+).
+Run the tests with `npm test` (Node 20+) and `npm run test:monitor` (Python 3).
 
 ## ❓ FAQ
 

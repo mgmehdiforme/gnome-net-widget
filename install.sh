@@ -10,7 +10,10 @@ ver="$(gnome-shell --version | grep -oE '[0-9]+' | head -1)"
 case "$ver" in 49|50) ;; *) echo "Warning: tested on GNOME 49 and 50, you have GNOME $ver." ;; esac
 
 mkdir -p "$DEST"
-cp "$SRC"/extension.js "$SRC"/widget.js "$SRC"/lib.js "$SRC"/metadata.json "$DEST"/
+cp "$SRC"/*.js "$SRC"/monitor.py "$SRC"/metadata.json "$DEST"/
+if systemctl --user is-active --quiet net-widget-monitor.service 2>/dev/null; then
+  systemctl --user restart net-widget-monitor.service && echo "Restarted the running monitor."
+fi
 echo "Installed to $DEST"
 
 if gnome-extensions enable "$UUID" 2>/dev/null; then

@@ -1,6 +1,8 @@
 // Net Widget — the visible widget and its data sources.
 // Layouts (right-click to switch): big, slim, pill, status, card.
 // Drag with the left button to move it; the position is remembered.
+// The ⋮ button (or a right-click) opens the options: Connection Advisor, modem
+// restart, layouts.
 // The 5G/4G badge reads the LAN router's read-only status call
 // (ZLT/Tozed-style /cgi-bin/http.cgi, cmd 113, no login). It hides itself
 // on networks whose router does not answer that call.
@@ -17,9 +19,12 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 import {
-    SIGNAL_MAX, PING_COUNT, splitRate, fmtRate, meterFrac, fmtBytes, parseNetDev, counterDelta,
+    SIGNAL_MAX, PING_COUNT, bandsFromMask, splitRate, fmtRate, meterFrac, fmtBytes, parseNetDev, counterDelta,
     parseDefaultRoutes, routerIp, routeInfo, parsePing, parseRouterStatus,
 } from './lib.js';
+import { ModemClient, ModemError, RebootWatch, modemIdFrom, uptimeFrom } from './modem.js';
+import { forgetLogin, loadLogin, modemTransport, saveLogin, sha256 } from './net.js';
+import { RestartDialog } from './restart-dialog.js';
 
 const PING_HOST = '1.1.1.1';
 const PING_EVERY_S = 6;
@@ -29,6 +34,8 @@ const MARGIN_X = 14;
 const MARGIN_Y = 4;
 const CELL_BACKOFF_S = 300;
 const ROUTER_MAX_BYTES = 64 * 1024;
+const RESTART_POLL_S = 4;
+const HERE = GLib.path_get_dirname(GLib.filename_from_uri(import.meta.url)[0]);
 
 const DOWN = [0.30, 0.78, 1.00];
 const UP = [0.80, 0.58, 1.00];
@@ -38,6 +45,7 @@ const LEVEL = {
     bad: { rgb: [0.97, 0.36, 0.36], word: 'BAD', title: 'Bad' },
     offline: { rgb: [0.97, 0.36, 0.36], word: 'OFFLINE', title: 'Offline' },
     wait: { rgb: [0.62, 0.65, 0.70], word: '…', title: 'Checking' },
+    restart: { rgb: [0.98, 0.75, 0.14], word: 'RESTART', title: 'Modem restarting' },
 };
 const CELL = {
     '5G': [0.18, 0.92, 0.84],
@@ -195,6 +203,7 @@ class BigView {
         this._bar.add_child(this._up.box);
         this._cell = cellBadge('big');
         this._bar.add_child(this._cell.actor);
+        this.optionsHost = this._bar;
 
         this.actor.add_child(this._panel);
         this.actor.add_child(this._bar);
@@ -298,6 +307,7 @@ class SlimView {
         this.actor.add_child(this._up.box);
         this._cell = cellBadge('slim');
         this.actor.add_child(this._cell.actor);
+        this.optionsHost = this.actor;
     }
 
     _block(arrow, color) {
@@ -324,7 +334,7 @@ class SlimView {
             `border-radius: 999px; box-shadow: 0 0 14px ${css(L.rgb, 0.35)}; padding: 4px 16px 4px 4px;`;
         this._chip.style = `background-color: ${css(L.rgb)}; border-radius: 999px; padding: 4px 12px;`;
         this._chipText.style = 'color: #0b0d12; font-size: 12pt; font-weight: 900; font-feature-settings: "tnum";';
-        this._chipText.text = s.level === 'offline' ? 'OFFLINE' : s.ms === null ? '…' : `${Math.round(s.ms)} ms`;
+        this._chipText.text = s.level === 'offline' || s.level === 'restart' ? L.word : s.ms === null ? '…' : `${Math.round(s.ms)} ms`;
         this._cell.update(s);
         for (const [b, bps] of [[this._down, s.rxs], [this._up, s.txs]]) {
             [b.value.text, b.unit.text] = splitRate(bps);
@@ -369,6 +379,7 @@ class PillView {
         this.actor.add_child(this._down);
         this.actor.add_child(this._up);
         this.actor.add_child(this._cell.actor);
+        this.optionsHost = this.actor;
     }
 
     update(s) {
@@ -395,6 +406,7 @@ class StatusView {
         this.actor.add_child(act);
         this._cell = cellBadge('small', 'margin-left: 2px; margin-right: 8px;');
         this.actor.add_child(this._cell.actor);
+        this.optionsHost = this.actor;
         this._lastSeq = -1;
         this._activity(this._rxIcon, 0, DOWN, -1);
         this._activity(this._txIcon, 0, UP, 1);
@@ -448,6 +460,7 @@ class CardView {
         this._routeLabel = label('color: rgba(255,255,255,0.55); font-size: 9pt; margin-left: 5px;');
         header.add_child(this._routeIcon);
         header.add_child(this._routeLabel);
+        this.optionsHost = header;
 
         const speeds = new St.BoxLayout({ style: 'margin-top: 10px;' });
         const col = (cap, arrow, color) => {
@@ -545,8 +558,23 @@ export class NetWidget {
         Main.layoutManager.addChrome(a, { trackFullscreen: true });
         this._sizeId = a.connect('notify::size', () => this._reposition());
 
+        // Options button: the same menu as a right-click, but visible.
+        const dots = new St.Button({
+            y_align: Clutter.ActorAlign.CENTER, can_focus: true, track_hover: true, accessible_name: 'Net Widget options',
+            child: new St.Icon({ icon_name: 'view-more-symbolic', icon_size: name === 'big' ? 18 : 15 }),
+        });
+        const paint = () => {
+            dots.style = 'margin-left: 6px; padding: 4px 2px; border-radius: 99px;' +
+                (dots.hover || dots.has_key_focus() ? 'color: #fff; background-color: rgba(255,255,255,0.18);' : 'color: rgba(255,255,255,0.6);');
+        };
+        for (const sig of ['notify::hover', 'key-focus-in', 'key-focus-out']) dots.connect(sig, paint);
+        paint();
+        dots.connect('clicked', () => this._menu.toggle());
+        this.view.optionsHost.add_child(dots);
+        const onDots = ev => { const t = global.stage.get_event_actor(ev); return !!t && dots.contains(t); };
+
         a.connect('button-press-event', (_a, ev) => {
-            if (ev.get_button() !== Clutter.BUTTON_PRIMARY) return Clutter.EVENT_PROPAGATE;
+            if (ev.get_button() !== Clutter.BUTTON_PRIMARY || onDots(ev)) return Clutter.EVENT_PROPAGATE;
             const [px, py] = ev.get_coords();
             this._drag = { px, py, ax: a.x, ay: a.y, moved: false, grab: global.stage.grab(a) };
             return Clutter.EVENT_STOP;
@@ -584,6 +612,20 @@ export class NetWidget {
         this._menu.actor.hide();
         this._menuMgr = new PopupMenu.PopupMenuManager(a);
         this._menuMgr.addMenu(this._menu);
+        const advisor = this._menu.addAction('Connection advisor…', () => this._openAdvisor(), 'network-cellular-symbolic');
+        const restart = this._menu.addAction('Restart modem…', () => this._askRestart(), 'system-reboot-symbolic');
+        const page = this._menu.addAction('Open modem page', () => {
+            try { Gio.AppInfo.launch_default_for_uri(`http://${this._modemIp}/`, global.create_app_launch_context(0, -1)); } catch (e) { Main.notifyError('Net Widget', e.message); }
+        }, 'web-browser-symbolic');
+        this._menu.connect('open-state-changed', (_m, open) => {
+            if (!open) return;
+            const known = !!this._modemIp && this._modemIp === routerIp(defaultRoutes());
+            advisor.label.text = this._advisorLabel();
+            advisor.visible = known || advisor.label.text.includes('·');
+            restart.visible = page.visible = known;
+            restart.setSensitive(!this._restarting);
+            restart.label.text = this._restarting ? 'Modem is restarting…' : 'Restart modem…';
+        });
         this._menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Layout'));
         for (const [key, title] of LAYOUTS) {
             const item = new PopupMenu.PopupMenuItem(title);
@@ -705,7 +747,7 @@ export class NetWidget {
             try { [, out] = p.communicate_utf8_finish(res); } catch (e) {
                 if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) return;
             }
-            if (!this.view) return;
+            if (!this.view || this._restarting) return;
             const r = parsePing(out);
             s.level = r.level; s.ms = r.ms; s.loss = r.loss;
             this.view.update(s);
@@ -739,9 +781,134 @@ export class NetWidget {
             }
             if (!this.view) return;
             // Not a supported router (or unreachable): ask again only every few minutes.
-            this._cellRetryAt = cell ? 0 : GLib.get_monotonic_time() / 1e6 + CELL_BACKOFF_S;
+            // A modem that worked before is only away for a moment (restart, Wi-Fi).
+            if (cell) this._modemIp = ip;
+            this._cellRetryAt = cell || ip === this._modemIp ? 0 : GLib.get_monotonic_time() / 1e6 + CELL_BACKOFF_S;
             this.s.cell = cell;
             this.view.update(this.s);
+        });
+    }
+
+    // ---------------- connection advisor and modem restart ----------------
+    _advisorLabel() {
+        try {
+            const dir = GLib.build_filenamev([GLib.get_user_data_dir(), 'gnome-net-widget', 'radio']);
+            const seen = JSON.parse(readFile(`${dir}/monitor.json`)).seen;
+            if (Date.now() / 1000 - seen > 300) return 'Connection advisor… · paused';
+            let ready = false;
+            try { ready = JSON.parse(readFile(`${dir}/report.json`)).ready; } catch (e) { /* first hour */ }
+            return ready ? 'Connection advisor… · result ready' : 'Connection advisor… · collecting data';
+        } catch (e) { return 'Connection advisor…'; }
+    }
+
+    _openAdvisor() {
+        try {
+            Gio.Subprocess.new(['gjs', '-m', `${HERE}/advisor.js`], Gio.SubprocessFlags.NONE);
+        } catch (e) {
+            Main.notifyError('Net Widget', `The Connection Advisor needs the “gjs” command: ${e.message}`);
+        }
+    }
+
+    _modem(ip) {
+        const post = modemTransport(this._http, ip, this._cancellable,
+            () => new ModemError('network', 'The modem did not answer.'));
+        return new ModemClient({ post, sha256 });
+    }
+
+    async _askRestart() {
+        const ip = this._modemIp;
+        if (!ip || this._restarting || this._dialog) return;
+        try {
+            const info = await this._modem(ip).info();
+            const id = modemIdFrom(info, sha256);
+            if (!this.view || this._dialog) return;
+            if (!id) throw new ModemError('unsupported', 'This modem did not identify itself.');
+            let saved = null;
+            try { saved = await loadLogin(id, this._cancellable); } catch (e) { /* no keyring: ask */ }
+            if (!this.view || this._dialog) return;
+            this._dialog = new RestartDialog({
+                saved: !!saved,
+                onConfirm: typed => this._restart(ip, id, typed ?? { ...saved, saved: true }).catch(e => console.error(`net-widget: ${e}`)),
+            });
+            this._dialog.connect('closed', () => { this._dialog = null; });
+            this._dialog.open();
+        } catch (e) { this._restartFailed(e); }
+    }
+
+    _restartFailed(e) {
+        if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED) || !this.view) return;
+        Main.notifyError('The modem was not restarted', e.message);
+    }
+
+    async _restart(ip, id, login) {
+        if (this._restarting || !this.view) return;
+        this._restarting = true;
+        const client = this._modem(ip);
+        let before;
+        try {
+            // Send the password hash only to the modem it belongs to.
+            const info = await client.info();
+            if (modemIdFrom(info, sha256) !== id) throw new ModemError('wrong-modem', 'You are connected to a different modem now.');
+            before = uptimeFrom(info);
+            await client.login(login.user, login.pass);
+            if (login.remember) {
+                try { await saveLogin(id, login.user, login.pass, this._cancellable); } catch (e) { console.error(`net-widget: keyring: ${e.message}`); }
+            }
+            await this._keepBands(client);
+            await client.reboot();
+        } catch (e) {
+            this._restarting = false;
+            if (e.code === 'password' && login.saved) forgetLogin(id).catch(() => {});
+            await client.logout();
+            this._restartFailed(e);
+            return;
+        }
+        if (!this.view) return;
+        const s = this.s;
+        s.level = 'restart'; s.ms = null; s.loss = 0;
+        this.view.update(s);
+        this._followRestart(ip, before);
+    }
+
+    /** While signed in, note which bands this modem supports, for the Advisor. */
+    async _keepBands(client) {
+        try {
+            const bands4 = bandsFromMask((await client.bandLock())?.all4);
+            if (!bands4.length) return;
+            const dir = GLib.build_filenamev([GLib.get_user_data_dir(), 'gnome-net-widget', 'radio']);
+            GLib.mkdir_with_parents(dir, 0o700);
+            GLib.file_set_contents(`${dir}/modem.json`, JSON.stringify({ bands4 }));
+        } catch (e) { /* optional */ }
+    }
+
+    _followRestart(ip, before) {
+        const now = () => GLib.get_monotonic_time() / 1e6;
+        const watch = new RebootWatch(now(), before);
+        const http = this._restartHttp = new Soup.Session({ timeout: 3 });
+        const client = new ModemClient({ post: modemTransport(http, ip, this._cancellable, e => e), sha256 });
+        let busy = false;
+        this._restartId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, RESTART_POLL_S, () => {
+            if (busy) return GLib.SOURCE_CONTINUE;
+            busy = true;
+            client.info().then(uptimeFrom, () => null).then(uptime => {
+                busy = false;
+                if (!this.view || !this._restarting) return;
+                const state = watch.see(now(), uptime);
+                if (state === 'waiting') return;
+                if (this._restartId) GLib.source_remove(this._restartId);
+                this._restartId = null;
+                this._restartHttp?.abort();
+                this._restartHttp = null;
+                this._restarting = false;
+                this.s.level = 'wait';
+                this.view.update(this.s);
+                this._ping();
+                this._pollCell();
+                if (state === 'done') Main.notify('Modem restarted', 'It is back and reconnecting to the mobile network.');
+                else if (state === 'ignored') Main.notifyError('The modem did not restart', 'It accepted the request but kept running. Try its web page.');
+                else Main.notifyError('The modem is not back yet', 'It has not answered for 6 minutes. Check its power and lights.');
+            });
+            return GLib.SOURCE_CONTINUE;
         });
     }
 
@@ -768,8 +935,13 @@ export class NetWidget {
     }
 
     destroy() {
-        for (const id of [this._tickId, this._pingId, this._saveId, this._cellId, this._switchId]) if (id) GLib.source_remove(id);
-        this._tickId = this._pingId = this._saveId = this._cellId = this._switchId = null;
+        for (const id of [this._tickId, this._pingId, this._saveId, this._cellId, this._switchId, this._restartId]) if (id) GLib.source_remove(id);
+        this._tickId = this._pingId = this._saveId = this._cellId = this._switchId = this._restartId = null;
+        this._restarting = false;
+        this._dialog?.destroy();
+        this._dialog = null;
+        this._restartHttp?.abort();
+        this._restartHttp = null;
         try { this._pingProc?.force_exit(); } catch (e) { /* already gone */ }
         this._pingProc = null;
         this._cancellable?.cancel();

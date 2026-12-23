@@ -15,6 +15,8 @@ jobs:
         run: npm run check
       - name: Unit tests
         run: npm test
+      - name: Monitor tests (Python)
+        run: npm run test:monitor
       - name: metadata.json is valid
         run: node -e "const m=require('./src/metadata.json'); if(!m.uuid||!m['shell-version'].length) process.exit(1); console.log(m.uuid, m['shell-version'])"
       - name: Pack extension zip
